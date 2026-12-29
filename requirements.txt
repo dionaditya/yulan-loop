@@ -1,0 +1,6 @@
+torch>=2.6
+transformers>=5.24
+# training extras (GPU box):
+# peft>=0.13
+# bitsandbytes>=0.45   (only for --4bit)
+# accelerate>=1.0
