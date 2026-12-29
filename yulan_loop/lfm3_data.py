@@ -43,7 +43,8 @@ DATASETS: List[Dict[str, Any]] = [
     dict(key="qwen35_toolcalling", repo="Mustafaege/qwen3.5-toolcalling-v1", limit=800),
     dict(key="vulcan", repo="xlelords/vulcan", limit=400),
     dict(key="supra_cot", repo="SupraLabs/Supra-Reasoning-CoT-Dataset-v2", limit=400),
-    dict(key="3dcodeverse", repo="3dcodeverse/3dcodeverse-2m", config="default", split="text", limit=800, reservoir=True),
+    dict(key="3dcodeverse", repo="3dcodeverse/3dcodeverse-2m", config="default", split="text",
+         limit=800, stride=25),
     dict(key="claude_reasoning", repo="angrygiraffe/claude-opus-4.6-4.7-reasoning-8.7k", limit=600),
     dict(key="maple", repo="tudor-iustin22/maple", limit=1000),
     dict(key="webdev", repo="ameeq-ul-haq/WebDev-Dataset", limit=800),
@@ -229,8 +230,14 @@ def iter_rows(entry: Dict[str, Any], max_rows: int, seed: int = 0,
             ds = ds.shuffle(seed=seed, buffer_size=buffer_size or 500)
         except Exception:
             pass
+    # stride sampling: memory-safe alternative to shuffle-buffering for sources
+    # whose parquet prefetch explodes (3dcodeverse shuffle spiked RSS 340MB→6.3GB
+    # on row 0 in a 4GB cgroup — killed the sweep three times).
+    stride = entry.get("stride")
     got = 0
-    for row in ds:
+    for i, row in enumerate(ds):
+        if stride and i % stride:
+            continue
         out = convert_row(entry["key"], row)
         if out is None or not _row_ok(out):
             continue
