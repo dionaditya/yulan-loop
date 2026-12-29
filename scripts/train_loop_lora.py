@@ -265,6 +265,11 @@ def main():
           f"(dropped {n0 - len(samples)}: >{args.window} tok or <{args.min_tokens} tok)")
     if not samples:
         raise SystemExit("no samples survive the window/min-tokens policy")
+    # host-RAM hardening: numpy int32/int8 instead of Python ints (~7x smaller;
+    # 60k samples × 3k tokens as Python lists ≈ 6-7 GB, as numpy ≈ 0.8 GB)
+    import numpy as _np
+    samples = [(_np.asarray(i, dtype=_np.int32), _np.asarray(m, dtype=_np.int8))
+               for i, m in samples]
 
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
     sched = torch.optim.lr_scheduler.LambdaLR(
@@ -304,7 +309,16 @@ def main():
             if packed is None:
                 continue
             in_ids, attn, loss_mask = packed
-            out = model(input_ids=in_ids, attention_mask=attn)
+            try:
+                out = model(input_ids=in_ids, attention_mask=attn)
+            except torch.cuda.OutOfMemoryError as e:
+                peak = (torch.cuda.max_memory_allocated() / 2**30
+                        if device.type == "cuda" else 0.0)
+                print(f"CUDA OOM at step {step}: window={args.window} "
+                      f"sample_len={in_ids.shape[1]} peak_vram={peak:.1f}GiB — "
+                      f"lower --window (V100 math-backend attention transient "
+                      f"scales ~quadratically)", flush=True)
+                raise SystemExit(42) from e
             logits = out.logits  # bf16; fp32 only inside each chunk
             shift_ids = in_ids[:, 1:]
             shift_mask = loss_mask[:, 1:]

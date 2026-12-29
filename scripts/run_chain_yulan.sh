@@ -23,7 +23,9 @@ export HF_HUB_ENABLE_HF_TRANSFER=1
 [ -s "$HOME/.hf_token" ] && export HF_TOKEN="$(cat "$HOME/.hf_token")"
 
 MODEL_ID="${MODEL_ID:-yulan-team/YuLan-Mini-Instruct}"
-WINDOW="${WINDOW:-16384}"          # fallback to 8192 if smoke OOMs
+WINDOW="${WINDOW:-4096}"          # V100 sm_70: no flash-attn for transformers-5;
+                                   # SDPA math backend materializes fp32 attention
+                                   # matrices (~15GB transient at 8k) → OOM. 4k is safe.
 MIN_TOKENS="${MIN_TOKENS:-512}"
 ROWS_PER_SOURCE="${ROWS_PER_SOURCE:-4000}"
 VALID_ROWS="${VALID_ROWS:-200}"
