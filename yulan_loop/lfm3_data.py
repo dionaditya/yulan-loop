@@ -201,22 +201,38 @@ def entry_dataset(entry: Dict[str, Any], streaming: bool = True):
                         streaming=streaming, **kw)
 
 
+# Pathological rows (whole-repo text dumps in sources like 3dcodeverse) would
+# blow the shuffle buffer / tokenizer memory; anything past this would be
+# dropped by max_len anyway, so skip it early.
+MAX_ROW_CHARS = 100_000
+
+
+def _row_ok(out: Any) -> bool:
+    if isinstance(out, str):
+        return len(out) <= MAX_ROW_CHARS
+    if isinstance(out, list):
+        return sum(len(str(m.get("content", ""))) for m in out) <= MAX_ROW_CHARS
+    return out is not None
+
+
 def iter_rows(entry: Dict[str, Any], max_rows: int, seed: int = 0,
-              streaming: bool = True):
+              streaming: bool = True, buffer_size: Optional[int] = None):
     """Yield converted samples for one source, stopping at ``max_rows``.
 
-    Failed conversions are skipped without consuming the row budget.
+    Failed conversions and oversized rows are skipped without consuming the
+    row budget. Reservoir shuffle buffer defaults to 500 rows — 2000-row
+    buffers on huge-text sources (3dcodeverse) OOM'd a 4 GB cgroup.
     """
     ds = entry_dataset(entry, streaming=streaming)
     if streaming and entry.get("reservoir"):
         try:
-            ds = ds.shuffle(seed=seed, buffer_size=2000)
+            ds = ds.shuffle(seed=seed, buffer_size=buffer_size or 500)
         except Exception:
             pass
     got = 0
     for row in ds:
         out = convert_row(entry["key"], row)
-        if out is None:
+        if out is None or not _row_ok(out):
             continue
         yield out
         got += 1
