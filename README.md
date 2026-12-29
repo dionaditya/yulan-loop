@@ -68,22 +68,39 @@ python scripts/smoke_test_yulan.py --model /root/models/YuLan-Mini-Instruct
 Latest CPU results (2026-12-29, bf16, 16-core, 512-token probe, 64-token greedy gens):
 see `RESULTS.md` (filled by the smoke run).
 
-## Adapting the model to loops (GPU)
+## Adapting the model to loops on REASONING data (GPU)
 
 `scripts/train_loop_lora.py` — frozen base (optional 4-bit NF4) + LoRA on the looped
-range's projections + trainable loop gates:
+range's projections + trainable loop gates. `--data` takes a reasoning-source spec:
 
 ```bash
-# on a 24GB card (4090-class):
+# default mix: gsm8k + cot_math + codeforces_cots (assistant-only loss, CoT kept verbatim)
 python scripts/train_loop_lora.py \
-    --base yulan-team/YuLan-Mini-Instruct --data data.jsonl \
+    --base yulan-team/YuLan-Mini-Instruct --data reasoning \
     --loops 2 --loop-start 28 --loop-end 56 --mode gated \
     --lora-r 32 --lora-alpha 64 --4bit --window 4096 \
-    --steps 300 --grad-accum 8 --out out/yulan-loop-lora
+    --steps 300 --grad-accum 8 --rows-per-source 4000 --out out/yulan-loop-reasoning
+
+# explicit sources / caps:
+--data "gsm8k,cot_math:2000,codeforces_cots:5000"
 ```
 
-Data: jsonl with `{"text": ...}`, `{"prompt": ..., "completion": ...}`, or
-`{"messages": [...]}` (with `--chat --assistant-only` for chat tuning).
+Registry (`yulan_loop/reasoning_data.py`, all repo ids verified on HF): `gsm8k`,
+`cot_math`, `cot_physics`, `codeforces_cots`, `supra_cot` — schema-tolerant
+converters (same style as the snl-loop-lora registry). YuLan-Mini-Instruct's chat
+template has no `<think>` splitting, so CoT stays ordinary assistant content; loss
+masks cover assistant tokens only.
+
+CPU wiring dry-run (no GPU needed):
+
+```bash
+python scripts/train_loop_lora.py --base yulan-team/YuLan-Mini-Instruct \
+    --data gsm8k:32 --tiny --loops 2 --loop-start 3 --loop-end 6 \
+    --steps 3 --window 512 --out /tmp/dry     # random tiny Llama, verifies the whole path
+```
+
+Local jsonl also works: `{"text": ...}`, `{"prompt"/"completion"}`, or
+`{"messages": [...]}` (with `--chat --assistant-only`).
 
 Output dir: `adapter/` (peft), `loop_gates.pt`, `loop_config.json`. Load for inference:
 

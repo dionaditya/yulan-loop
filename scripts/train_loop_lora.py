@@ -21,10 +21,16 @@ python scripts/train_loop_lora.py --base yulan-team/YuLan-Mini-Instruct \
 python scripts/train_loop_lora.py --base ... --data chat.jsonl --chat \
     --assistant-only ...
 
-Data formats for --data (jsonl or dir of jsonl):
-  {"text": "..."}                     plain continuation, loss on all tokens
-  {"messages": [...]}                 chat; needs --chat; last msg = assistant
-  {"prompt": "...", "completion": "..."}  loss on completion only
+Data formats for --data:
+  reasoning-source spec (no file path):
+    "reasoning"                        default mix: gsm8k + cot_math + codeforces_cots
+    "gsm8k,cot_math:2000"              explicit sources, per-source row caps
+    (see yulan_loop/reasoning_data.py REASONING_SOURCES for the registry;
+     samples get assistant-only loss masks automatically)
+  local jsonl file or dir of jsonl:
+    {"text": "..."}                     plain continuation, loss on all tokens
+    {"messages": [...]}                 chat; needs --chat; last msg = assistant
+    {"prompt": "...", "completion": "..."}  loss on completion only
 """
 import argparse
 import json
@@ -39,6 +45,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from transformers import AutoTokenizer, AutoModelForCausalLM, TrainingArguments  # noqa: F401
 from yulan_loop import LoopedLlama
+from yulan_loop.reasoning_data import build_reasoning_samples
 
 
 def load_samples(path: Path, tokenizer, args):
@@ -125,6 +132,10 @@ def main():
     ap.add_argument("--chat", action="store_true", help="data uses {messages: [...]}")
     ap.add_argument("--assistant-only", action="store_true", help="loss on assistant turn only")
     ap.add_argument("--eval-every", type=int, default=50)
+    ap.add_argument("--rows-per-source", type=int, default=4000,
+                    help="cap per reasoning source when --data is a source spec")
+    ap.add_argument("--tiny", action="store_true",
+                    help="debug: random-init tiny Llama instead of the real base (CPU wiring dry-run)")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -146,9 +157,21 @@ def main():
         )
 
     print(f"loading base {args.base} ...")
-    wrapped = LoopedLlama.from_pretrained(args.base, num_loops=args.loops,
-                                          loop_start=args.loop_start, loop_end=args.loop_end,
-                                          gate_mode=args.mode, **model_kwargs)
+    if args.tiny:
+        from transformers import LlamaConfig, LlamaForCausalLM as _LFCL
+        tiny_cfg = LlamaConfig(
+            vocab_size=tok.vocab_size, hidden_size=128, intermediate_size=256,
+            num_hidden_layers=6, num_attention_heads=4, num_key_value_heads=2,
+            max_position_embeddings=args.window, rope_theta=10000.0,
+        )
+        wrapped = LoopedLlama(_LFCL(tiny_cfg), num_loops=args.loops,
+                              loop_start=min(args.loop_start, 5),
+                              loop_end=min(args.loop_end, 6), gate_mode=args.mode)
+        print("TINY debug mode: random-init 6-layer Llama — wiring dry-run only")
+    else:
+        wrapped = LoopedLlama.from_pretrained(args.base, num_loops=args.loops,
+                                              loop_start=args.loop_start, loop_end=args.loop_end,
+                                              gate_mode=args.mode, **model_kwargs)
     n_base = wrapped.n_params()
 
     # LoRA via peft on the looped range's projections
@@ -174,8 +197,15 @@ def main():
           f"{n_train/1e6:.1f}M ({100*n_train/n_base:.2f}%)")
     print(f"loop config: {args.loops} loops over layers [{args.loop_start},{args.loop_end}), mode={args.mode}")
 
-    # data
-    samples = load_samples(Path(args.data), tok, args)
+    # data: local jsonl path, or a reasoning-source spec
+    # ("reasoning" = default mix; or "gsm8k,cot_math:2000,codeforces_cots:5000")
+    if Path(args.data).exists() or args.data.endswith(".jsonl"):
+        samples = load_samples(Path(args.data), tok, args)
+    else:
+        spec = "" if args.data == "reasoning" else args.data
+        samples = build_reasoning_samples(tok, sources=spec,
+                                          rows_per_source=args.rows_per_source,
+                                          max_len=args.window)
     print(f"loaded {len(samples)} samples")
     if not samples:
         raise SystemExit("no samples found")
