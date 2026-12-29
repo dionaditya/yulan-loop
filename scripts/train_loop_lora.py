@@ -46,6 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from transformers import AutoTokenizer, AutoModelForCausalLM, TrainingArguments  # noqa: F401
 from yulan_loop import LoopedLlama
 from yulan_loop.reasoning_data import build_reasoning_samples
+from yulan_loop.lfm3_data import build_lfm3_samples, ALL_KEYS as LFM3_KEYS
 
 
 def load_samples(path: Path, tokenizer, args):
@@ -58,6 +59,20 @@ def load_samples(path: Path, tokenizer, args):
                 if not line:
                     continue
                 obj = json.loads(line)
+                if "ids" in obj:  # pre-built (prepare_data.py output)
+                    ids = obj["ids"]
+                    m = obj.get("mask")
+                    if isinstance(m, list) and m and isinstance(m[0], (list, tuple)):
+                        mask = [0] * len(ids)
+                        for s, e in m:
+                            for j in range(s, min(e, len(ids))):
+                                mask[j] = 1
+                    elif isinstance(m, list):
+                        mask = list(m)
+                    else:
+                        mask = [1] * len(ids)
+                    samples.append((ids, mask))
+                    continue
                 if args.chat and "messages" in obj:
                     msgs = obj["messages"]
                     if args.assistant_only and msgs and msgs[-1]["role"] == "assistant":
@@ -114,6 +129,8 @@ def collate(samples, window, device, pad_id):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True, help="base checkpoint: HF id or local dir")
+    ap.add_argument("--tokenizer", default=None,
+                    help="tokenizer source (default: --base; use a local path in --tiny mode)")
     ap.add_argument("--data", required=True, help="jsonl file or dir of jsonl")
     ap.add_argument("--out", required=True)
     ap.add_argument("--loops", type=int, default=2)
@@ -144,7 +161,7 @@ def main():
     if device.type != "cuda":
         print("WARNING: no CUDA device — this trainer is meant for GPU runs", file=sys.stderr)
 
-    tok = AutoTokenizer.from_pretrained(args.base)
+    tok = AutoTokenizer.from_pretrained(args.tokenizer or args.base)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
 
@@ -197,10 +214,15 @@ def main():
           f"{n_train/1e6:.1f}M ({100*n_train/n_base:.2f}%)")
     print(f"loop config: {args.loops} loops over layers [{args.loop_start},{args.loop_end}), mode={args.mode}")
 
-    # data: local jsonl path, or a reasoning-source spec
-    # ("reasoning" = default mix; or "gsm8k,cot_math:2000,codeforces_cots:5000")
+    # data: local jsonl path, pre-built ids+mask jsonl, "lfm3[:key1,key2]"
+    # (21-source frontier-reasoning suite), "reasoning" mix, or source spec
     if Path(args.data).exists() or args.data.endswith(".jsonl"):
         samples = load_samples(Path(args.data), tok, args)
+    elif args.data.startswith("lfm3"):
+        spec = args.data[4:].lstrip(":")
+        keys = [k.strip() for k in spec.split(",") if k.strip()] or None
+        samples = build_lfm3_samples(tok, keys=keys, rows_per_source=args.rows_per_source,
+                                     max_len=args.window, seed=args.seed)
     else:
         spec = "" if args.data == "reasoning" else args.data
         samples = build_reasoning_samples(tok, sources=spec,

@@ -71,25 +71,40 @@ see `RESULTS.md` (filled by the smoke run).
 ## Adapting the model to loops on REASONING data (GPU)
 
 `scripts/train_loop_lora.py` — frozen base (optional 4-bit NF4) + LoRA on the looped
-range's projections + trainable loop gates. `--data` takes a reasoning-source spec:
+range's projections + trainable loop gates. `--data` options:
 
 ```bash
-# default mix: gsm8k + cot_math + codeforces_cots (assistant-only loss, CoT kept verbatim)
+# LFM3 21-source suite (frontier-model reasoning: SmartCode-Fable distill CoT,
+# claude-opus reasoning, CoT math/physics/code, codeforces CoT, agentic/code, …):
 python scripts/train_loop_lora.py \
-    --base yulan-team/YuLan-Mini-Instruct --data reasoning \
+    --base yulan-team/YuLan-Mini-Instruct --data lfm3 \
     --loops 2 --loop-start 28 --loop-end 56 --mode gated \
     --lora-r 32 --lora-alpha 64 --4bit --window 4096 \
     --steps 300 --grad-accum 8 --rows-per-source 4000 --out out/yulan-loop-reasoning
 
-# explicit sources / caps:
---data "gsm8k,cot_math:2000,codeforces_cots:5000"
+# subset of sources:  --data "lfm3:cot_math,codeforces_cots,claude_reasoning"
+# small reasoning mix (gsm8k + cot_math + codeforces):  --data reasoning
+# explicit caps:  --data "gsm8k,cot_math:2000"
 ```
 
-Registry (`yulan_loop/reasoning_data.py`, all repo ids verified on HF): `gsm8k`,
-`cot_math`, `cot_physics`, `codeforces_cots`, `supra_cot` — schema-tolerant
-converters (same style as the snl-loop-lora registry). YuLan-Mini-Instruct's chat
-template has no `<think>` splitting, so CoT stays ordinary assistant content; loss
-masks cover assistant tokens only.
+Large runs: pre-build data once (tokenisation off the GPU box), like the snl chain:
+
+```bash
+python scripts/prepare_data.py --tokenizer /root/models/YuLan-Mini-Instruct \
+    --out-dir ./data --suite lfm3 --rows-per-source 4000 --valid-rows 400 --max-len 4096
+python scripts/train_loop_lora.py --base ... --data ./data/train.jsonl ...
+```
+
+Registries:
+- `yulan_loop/lfm3_data.py` — the LFM3 Plateau 22-dataset suite (2 invalid
+  `angrygiraffe/` entries replaced by `claude_reasoning` frontier CoT, script-based
+  `commitpackft` dropped → 21 sources; all repo ids HF-verified). Assistant-turn-only
+  loss masks, multi-turn safe, rendered against the real chat template.
+- `yulan_loop/reasoning_data.py` — small focused mix: `gsm8k`, `cot_math`,
+  `cot_physics`, `codeforces_cots`, `supra_cot`.
+
+YuLan-Mini-Instruct's chat template has no `` splitting, so CoT stays
+ordinary assistant content.
 
 CPU wiring dry-run (no GPU needed):
 
