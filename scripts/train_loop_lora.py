@@ -152,6 +152,8 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--dtype", default="auto", choices=["auto", "bf16", "fp16"],
+                    help="auto: bf16 when supported, fp16 on Volta/V100")
     ap.add_argument("--4bit", dest="four_bit", action="store_true", help="load base in bitsandbytes NF4")
     ap.add_argument("--chat", action="store_true", help="data uses {messages: [...]}")
     ap.add_argument("--assistant-only", action="store_true", help="loss on assistant turn only")
@@ -175,12 +177,21 @@ def main():
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
 
-    model_kwargs = {"torch_dtype": torch.bfloat16}
+    if args.dtype == "auto":
+        dtype = (torch.float16
+                 if device.type == "cuda" and not torch.cuda.is_bf16_supported()
+                 else torch.bfloat16)
+        if dtype is torch.float16:
+            print("note: no native bf16 (Volta/V100) — fp16 throughout")
+    else:
+        dtype = torch.float16 if args.dtype == "fp16" else torch.bfloat16
+
+    model_kwargs = {"torch_dtype": dtype}
     if args.four_bit:
         from transformers import BitsAndBytesConfig
         model_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True, bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=dtype, bnb_4bit_use_double_quant=True,
         )
 
     print(f"loading base {args.base} ...")

@@ -132,7 +132,10 @@ def main():
     args = ap.parse_args()
 
     device = torch.device(args.device)
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    if device.type == "cuda":
+        dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
+    else:
+        dtype = torch.float32
     tok = AutoTokenizer.from_pretrained(args.base)
 
     ds = load_dataset("openai/gsm8k", "main", split="test")
