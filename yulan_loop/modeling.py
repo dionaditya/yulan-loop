@@ -52,6 +52,11 @@ class LoopConfig:
     loop_end: Optional[int] = None     # last physical layer index (exclusive); None = all
     gate_mode: str = "gated"           # "gated" | "residual"
     gate_init: float = 0.0             # init value for gated-mode loop gates
+    # Experiment knob: Gaussian noise on the final hidden state (training only).
+    # "diffusion": per-forward noise level t ~ U(0,1), sigma = noise_sigma * t
+    #   (diffusion-style random corruption level); "fixed": constant sigma.
+    noise_sigma: float = 0.0
+    noise_mode: str = "diffusion"      # "diffusion" | "fixed" | "off"
 
     def validate(self, num_hidden_layers: int) -> None:
         if self.num_loops < 1:
@@ -61,6 +66,10 @@ class LoopConfig:
             raise ValueError(
                 f"invalid loop range [{self.loop_start}, {end}) for {num_hidden_layers} layers"
             )
+        if self.noise_sigma < 0:
+            raise ValueError("noise_sigma must be >= 0")
+        if self.noise_mode not in ("diffusion", "fixed", "off"):
+            raise ValueError(f"noise_mode must be diffusion/fixed/off, got {self.noise_mode!r}")
 
 
 class LoopedLlama(nn.Module):
@@ -74,13 +83,16 @@ class LoopedLlama(nn.Module):
         loop_end: Optional[int] = None,
         gate_mode: str = "gated",
         gate_init: float = 0.0,
+        noise_sigma: float = 0.0,
+        noise_mode: str = "diffusion",
     ):
         super().__init__()
         if gate_mode not in ("gated", "residual"):
             raise ValueError(f"gate_mode must be 'gated' or 'residual', got {gate_mode!r}")
         self.base = base
         cfg = base.config
-        self.loop_config = LoopConfig(num_loops, loop_start, loop_end, gate_mode, gate_init)
+        self.loop_config = LoopConfig(num_loops, loop_start, loop_end, gate_mode, gate_init,
+                                      noise_sigma, noise_mode)
         self.loop_config.validate(cfg.num_hidden_layers)
         if self.loop_config.loop_end is None:
             self.loop_config.loop_end = cfg.num_hidden_layers
@@ -91,6 +103,11 @@ class LoopedLlama(nn.Module):
         self.num_loops = num_loops
         self.loop_start = loop_start
         self.loop_end = loop_end if loop_end is not None else cfg.num_hidden_layers
+        # training memory: per-layer gradient checkpointing (off for inference)
+        self.gradient_checkpointing = False
+
+    def enable_gradient_checkpointing(self) -> None:
+        self.gradient_checkpointing = True
 
     # ------------------------------------------------------------------ utils
     @property
@@ -157,14 +174,31 @@ class LoopedLlama(nn.Module):
             layer = model.layers[li]
             # per-(loop, layer) cache slot, Nanbeige-style
             layer.self_attn.layer_idx = loop_idx * L + li
-            out = layer(
-                hidden,
-                attention_mask=causal_mask,
-                position_ids=position_ids,
-                position_embeddings=position_embeddings,
-                cache=cache,
-                use_cache=use_cache,
-            )
+
+            # gradient checkpointing during training (use_cache is False there,
+            # so no cache writes happen inside the checkpointed region)
+            if self.gradient_checkpointing and self.training and cache is None:
+                from torch.utils.checkpoint import checkpoint as _ckpt
+                out = _ckpt(
+                    lambda h: layer(
+                        h,
+                        attention_mask=causal_mask,
+                        position_ids=position_ids,
+                        position_embeddings=position_embeddings,
+                        cache=None,
+                        use_cache=False,
+                    ),
+                    hidden, use_reentrant=False,
+                )
+            else:
+                out = layer(
+                    hidden,
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    position_embeddings=position_embeddings,
+                    cache=cache,
+                    use_cache=use_cache,
+                )
             if lc.gate_mode == "gated" and loop_idx > 0:
                 g = self.loop_gates[loop_idx - 1]
                 hidden = hidden + g * (out - hidden)
@@ -179,6 +213,18 @@ class LoopedLlama(nn.Module):
                 run_layer(li, loop_idx)
         for li in range(lc.loop_end, L):
             run_layer(li, 0)
+
+        # Experiment: Gaussian noise on the final hidden state (training only).
+        # diffusion-style: per-forward random corruption level t ~ U(0,1).
+        if self.training and lc.noise_sigma > 0 and lc.noise_mode != "off":
+            if lc.noise_mode == "diffusion":
+                t = torch.rand((), device=hidden.device, dtype=hidden.dtype)
+                sigma = lc.noise_sigma * t
+            else:
+                sigma = torch.tensor(float(lc.noise_sigma), device=hidden.device,
+                                     dtype=hidden.dtype)
+            if float(sigma) > 0:
+                hidden = hidden + sigma * torch.randn_like(hidden)
 
         hidden = model.norm(hidden)
         logits = torch.nn.functional.linear(hidden, self._lm_head_weight())
@@ -263,6 +309,8 @@ class LoopedLlama(nn.Module):
         loop_end: Optional[int] = None,
         gate_mode: str = "gated",
         gate_init: float = 0.0,
+        noise_sigma: float = 0.0,
+        noise_mode: str = "diffusion",
         torch_dtype: Optional[torch.dtype] = None,
         loop_config_path: Optional[Union[str, Path]] = None,
         **model_kwargs,
@@ -275,12 +323,14 @@ class LoopedLlama(nn.Module):
             lc = LoopConfig(**json.loads(Path(loop_config_path).read_text()))
             num_loops, loop_start, loop_end = lc.num_loops, lc.loop_start, lc.loop_end
             gate_mode, gate_init = lc.gate_mode, lc.gate_init
+            noise_sigma, noise_mode = lc.noise_sigma, lc.noise_mode
         if torch_dtype is None:
             torch_dtype = torch.bfloat16
         base = LlamaForCausalLM.from_pretrained(
             str(base_id), torch_dtype=torch_dtype, **model_kwargs
         )
-        return cls(base, num_loops, loop_start, loop_end, gate_mode, gate_init)
+        return cls(base, num_loops, loop_start, loop_end, gate_mode, gate_init,
+                   noise_sigma, noise_mode)
 
     # ------------------------------------------------------------------ misc
     def n_params(self) -> int:

@@ -104,12 +104,13 @@ def load_samples(path: Path, tokenizer, args):
     return samples
 
 
-def collate(samples, window, device, pad_id):
+def collate(samples, window, device, pad_id, min_tokens=0):
     batch_ids, batch_mask = [], []
     for ids, mask in samples:
-        ids = ids[:window]
-        mask = mask[:window]
-        if len(ids) < 2:
+        # no-truncation policy (snl-loop-lora style): whole samples only.
+        # Over-length samples are dropped, never cut — the pre-training filter
+        # removes them; this is a safety net for direct jsonl loads.
+        if len(ids) > window or len(ids) < max(2, min_tokens):
             continue
         batch_ids.append(torch.tensor(ids, dtype=torch.long))
         batch_mask.append(torch.tensor(mask, dtype=torch.long))
@@ -137,10 +138,16 @@ def main():
     ap.add_argument("--loop-start", type=int, default=28)
     ap.add_argument("--loop-end", type=int, default=56)
     ap.add_argument("--mode", default="gated", choices=["gated", "residual"])
+    ap.add_argument("--noise-sigma", type=float, default=0.0,
+                    help="Gaussian noise sigma on the final hidden state (training only)")
+    ap.add_argument("--noise-mode", default="diffusion", choices=["diffusion", "fixed", "off"],
+                    help="diffusion: per-forward t~U(0,1), sigma=noise_sigma*t; fixed: constant")
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-alpha", type=int, default=64)
     ap.add_argument("--lora-dropout", type=float, default=0.05)
     ap.add_argument("--window", type=int, default=4096)
+    ap.add_argument("--min-tokens", type=int, default=0,
+                    help="drop samples shorter than this (snl-style full-window filtering)")
     ap.add_argument("--steps", type=int, default=300)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--batch", type=int, default=1)
@@ -149,6 +156,9 @@ def main():
     ap.add_argument("--chat", action="store_true", help="data uses {messages: [...]}")
     ap.add_argument("--assistant-only", action="store_true", help="loss on assistant turn only")
     ap.add_argument("--eval-every", type=int, default=50)
+    ap.add_argument("--save-every", type=int, default=0,
+                    help="intermediate checkpoint (adapter+gates+config) every N steps; 0=only final")
+    ap.add_argument("--no-gradient-checkpointing", action="store_true")
     ap.add_argument("--rows-per-source", type=int, default=4000,
                     help="cap per reasoning source when --data is a source spec")
     ap.add_argument("--tiny", action="store_true",
@@ -183,12 +193,14 @@ def main():
         )
         wrapped = LoopedLlama(_LFCL(tiny_cfg), num_loops=args.loops,
                               loop_start=min(args.loop_start, 5),
-                              loop_end=min(args.loop_end, 6), gate_mode=args.mode)
+                              loop_end=min(args.loop_end, 6), gate_mode=args.mode,
+                              noise_sigma=args.noise_sigma, noise_mode=args.noise_mode)
         print("TINY debug mode: random-init 6-layer Llama — wiring dry-run only")
     else:
         wrapped = LoopedLlama.from_pretrained(args.base, num_loops=args.loops,
                                               loop_start=args.loop_start, loop_end=args.loop_end,
-                                              gate_mode=args.mode, **model_kwargs)
+                                              gate_mode=args.mode, noise_sigma=args.noise_sigma,
+                                              noise_mode=args.noise_mode, **model_kwargs)
     n_base = wrapped.n_params()
 
     # LoRA via peft on the looped range's projections
@@ -213,6 +225,9 @@ def main():
     print(f"base params: {n_base/1e9:.2f}B | trainable (LoRA r={args.lora_r} + {n_gate_params} gate params): "
           f"{n_train/1e6:.1f}M ({100*n_train/n_base:.2f}%)")
     print(f"loop config: {args.loops} loops over layers [{args.loop_start},{args.loop_end}), mode={args.mode}")
+    if not args.no_gradient_checkpointing:
+        wrapped.enable_gradient_checkpointing()
+        print("gradient checkpointing: ON (per-layer, training only)")
 
     # data: local jsonl path, pre-built ids+mask jsonl, "lfm3[:key1,key2]"
     # (21-source frontier-reasoning suite), "reasoning" mix, or source spec
@@ -231,6 +246,14 @@ def main():
     print(f"loaded {len(samples)} samples")
     if not samples:
         raise SystemExit("no samples found")
+    # no-truncation policy: whole samples only — over-length samples are dropped,
+    # never cut (snl-loop-lora style); drop counts are reported per build stage
+    n0 = len(samples)
+    samples = [(i, m) for i, m in samples if args.min_tokens <= len(i) <= args.window]
+    print(f"data policy: whole samples only, no truncation — kept {len(samples)}/{n0} "
+          f"(dropped {n0 - len(samples)}: >{args.window} tok or <{args.min_tokens} tok)")
+    if not samples:
+        raise SystemExit("no samples survive the window/min-tokens policy")
 
     opt = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0, betas=(0.9, 0.95))
     sched = torch.optim.lr_scheduler.LambdaLR(
@@ -246,6 +269,19 @@ def main():
     run_loss, run_tok = 0.0, 0
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+    LOSS_CHUNK = 4096  # fp32 log-softmax kept to one chunk; per-chunk backward
+
+    def save_ckpt(path: Path):
+        path.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(path / "adapter")
+        torch.save({k: v.detach().cpu() for k, v in model.named_parameters()
+                    if "loop_gates" in k}, path / "loop_gates.pt")
+        (path / "loop_config.json").write_text(json.dumps({
+            "base": args.base, "num_loops": args.loops, "loop_start": args.loop_start,
+            "loop_end": args.loop_end, "gate_mode": args.mode,
+            "lora_r": args.lora_r, "lora_alpha": args.lora_alpha, "step": step,
+            "noise_sigma": args.noise_sigma, "noise_mode": args.noise_mode,
+        }, indent=2))
 
     while step < args.steps:
         rng.shuffle(samples)
@@ -253,21 +289,23 @@ def main():
         acc_loss, acc_n = 0.0, 0
         for b in range(args.grad_accum):
             batch = samples[(step * args.grad_accum + b) % len(samples)]
-            packed = collate([batch], args.window, device, tok.pad_token_id)
+            packed = collate([batch], args.window, device, tok.pad_token_id, args.min_tokens)
             if packed is None:
                 continue
             in_ids, attn, loss_mask = packed
             out = model(input_ids=in_ids, attention_mask=attn)
-            logits = out.logits.float()
-            shift_logits = logits[:, :-1, :].contiguous()
-            shift_ids = in_ids[:, 1:].contiguous()
-            shift_mask = loss_mask[:, 1:].contiguous()
-            lp = torch.log_softmax(shift_logits, dim=-1)
-            tok_loss = -lp.gather(2, shift_ids.unsqueeze(-1)).squeeze(-1) * shift_mask
+            logits = out.logits  # bf16; fp32 only inside each chunk
+            shift_ids = in_ids[:, 1:]
+            shift_mask = loss_mask[:, 1:]
             n_tok = shift_mask.sum().clamp(min=1)
-            loss = tok_loss.sum() / n_tok / args.grad_accum
-            loss.backward()
-            acc_loss += tok_loss.sum().item()
+            S = shift_ids.shape[1]
+            for s0 in range(0, S, LOSS_CHUNK):
+                s1 = min(s0 + LOSS_CHUNK, S)
+                lp = torch.log_softmax(logits[:, s0:s1, :].float(), dim=-1)
+                tok_loss = (-lp.gather(2, shift_ids[:, s0:s1].unsqueeze(-1)).squeeze(-1)
+                            * shift_mask[:, s0:s1])
+                acc_loss += tok_loss.sum().item()
+                (tok_loss.sum() / n_tok / args.grad_accum).backward(retain_graph=(s1 < S))
             acc_n += int(n_tok.item())
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         opt.step()
@@ -277,9 +315,15 @@ def main():
         run_tok += acc_n
         if step % 10 == 0 or step == args.steps:
             el = time.time() - t_start
+            vram = (torch.cuda.max_memory_allocated() / 2**30
+                    if device.type == "cuda" else 0.0)
             print(f"step {step}/{args.steps}  loss {run_loss/max(run_tok,1):.4f}  "
-                  f"({el:.0f}s elapsed, {(step)/max(el,1e-6)*60:.1f} steps/min)", flush=True)
+                  f"({el:.0f}s elapsed, {step/max(el,1e-6)*60:.1f} steps/min"
+                  + (f", peak VRAM {vram:.1f}GiB" if vram else "") + ")", flush=True)
             run_loss, run_tok = 0.0, 0
+        if args.save_every and step % args.save_every == 0:
+            save_ckpt(out_dir / f"ckpt-{step}")
+            print(f"  [saved] {out_dir}/ckpt-{step}", flush=True)
         if args.eval_every and step % args.eval_every == 0:
             model.eval()
             ev = samples[: min(8, len(samples))]
@@ -299,14 +343,7 @@ def main():
             model.train()
 
     # save: LoRA adapter + gates + loop config (base stays referenced, not copied)
-    model.save_pretrained(out_dir / "adapter")
-    gates = {k: v.detach().cpu() for k, v in model.named_parameters() if "loop_gates" in k}
-    torch.save(gates, out_dir / "loop_gates.pt")
-    (out_dir / "loop_config.json").write_text(json.dumps({
-        "base": args.base,
-        "num_loops": args.loops, "loop_start": args.loop_start, "loop_end": args.loop_end,
-        "gate_mode": args.mode, "lora_r": args.lora_r, "lora_alpha": args.lora_alpha,
-    }, indent=2))
+    save_ckpt(out_dir)
     print(f"saved adapter + gates + loop config to {out_dir}")
 
 
