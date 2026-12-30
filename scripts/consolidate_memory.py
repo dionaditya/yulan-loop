@@ -32,7 +32,25 @@ LEARNER_INSTR = (
     "that would be useful to remember for later sessions: key facts, domain knowledge, "
     "recurring patterns, notable style or language features. "
     "Output ONLY a JSON list of at most 5 short strings (each max 15 words). "
-    "If the text contains nothing worth remembering, output [].\n\nTEXT:\n"
+    "If the text contains nothing worth remembering, output [].\n\n"
+    "EXAMPLES\n"
+    "TEXT: Ana walked to the harbor because Don Quijote's ships had finally arrived; "
+    "she had not slept in two days and kept checking the manifest for the missing crate.\n"
+    "OUTPUT: [\"Ana waits for Don Quijote's ships at the harbor\", "
+    "\"Ana has not slept in two days\", \"A manifest crate is missing\"]\n\n"
+    "TEXT: The transformer block applies layer norm before attention; residual "
+    "connections carry the input forward; position information is injected via "
+    "rotary embeddings.\n"
+    "OUTPUT: [\"Pre-norm blocks normalize before attention\", "
+    "\"Residuals carry the block input forward\", \"RoPE injects position info\"]\n\n"
+    "TEXT:\n"
+)
+
+VERIFY_INSTR = (
+    "You are a strict fact-checker. SOURCE TEXT:\n{text}\n\n"
+    "Check each CLAIM below against the source text. For each, output exactly one "
+    "line: 'N: SUPPORTED', 'N: UNSUPPORTED', or 'N: CORRECTED: <fixed claim>'.\n\n"
+    "CLAIMS:\n{claims}\n"
 )
 
 
