@@ -102,17 +102,17 @@ def main():
                 out_ids = m.generate(pids, max_new_tokens=args.max_new, do_sample=False)
             resp = tok.decode(out_ids[0, pids.shape[1]:], skip_special_tokens=True).strip()
             entries = None
-            m = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", resp)
-            if m:
+            fm = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", resp)
+            if fm:
                 try:
-                    entries = json.loads(m.group(1))
+                    entries = json.loads(fm.group(1))
                 except Exception:
                     pass
             if entries is None:
-                m = re.search(r"\[[\s\S]*\]", resp)
-                if m:
+                gm = re.search(r"\[[\s\S]*\]", resp)
+                if gm:
                     try:
-                        entries = json.loads(m.group(0))
+                        entries = json.loads(gm.group(0))
                     except Exception:
                         pass
             rec = {"src": o.get("src", "?"), "cat": o.get("cat", "?"),
