@@ -27,6 +27,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from transformers import AutoTokenizer
 from yulan_loop import LoopedLlama
 
+
+def _norm_entry(e):
+    """Unwrap a single memory entry to a plain string (handles {'string': x} etc.)."""
+    if isinstance(e, str):
+        return e.strip()
+    if isinstance(e, dict):
+        for k in ("string", "text", "memory", "entry", "content", "value", "fact"):
+            v = e.get(k)
+            if isinstance(v, str):
+                return v.strip()
+        for v in e.values():
+            if isinstance(v, str):
+                return v.strip()
+    return str(e).strip()
+
+
+def extract_entries(resp):
+    """Robustly extract <=5 memory-entry strings from a raw writer response.
+
+    Handles the shapes a 2.4B writer actually emits: fenced JSON, bare JSON
+    array, numbered lists of quoted strings (often after a preamble like
+    'Here are five short strings...'), and dict-shaped entries
+    ({'string': x} -> x). Returns None if nothing extractable is found.
+    """
+    if not resp:
+        return None
+    m = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", resp)
+    if m:
+        try:
+            arr = json.loads(m.group(1))
+            if isinstance(arr, list):
+                return [_norm_entry(e) for e in arr][:5]
+        except Exception:
+            pass
+    m = re.search(r"\[[\s\S]*\]", resp)
+    if m:
+        try:
+            arr = json.loads(m.group(0))
+            if isinstance(arr, list):
+                return [_norm_entry(e) for e in arr][:5]
+        except Exception:
+            pass
+    items = re.findall(r'(?:^|\n)\s*\d+[.)]\s*"([^"]{3,})"', resp)
+    if items:
+        return [s.strip() for s in items][:5]
+    items = re.findall(r'(?:^|\n)\s*\d+[.)]\s*([^\n]{3,})', resp)
+    if items:
+        return [s.strip().strip('"') for s in items][:5]
+    return None
+
+
 LEARNER_INSTR = (
     "You are a memory consolidation model. From the TEXT below, write memory entries "
     "that would be useful to remember for later sessions: key facts, domain knowledge, "
@@ -91,20 +142,7 @@ def main():
             with torch.no_grad():
                 out_ids = m.generate(pids, max_new_tokens=args.max_new, do_sample=False)
             resp = tok.decode(out_ids[0, pids.shape[1]:], skip_special_tokens=True).strip()
-            entries = None
-            fm = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", resp)
-            if fm:
-                try:
-                    entries = json.loads(fm.group(1))
-                except Exception:
-                    pass
-            if entries is None:
-                gm = re.search(r"\[[\s\S]*\]", resp)
-                if gm:
-                    try:
-                        entries = json.loads(gm.group(0))
-                    except Exception:
-                        pass
+            entries = extract_entries(resp)
             rec = {"src": o.get("src", "?"), "cat": o.get("cat", "?"),
                    "head": text[:120].replace("\n", " "), "response": resp,
                    "entries": entries,
