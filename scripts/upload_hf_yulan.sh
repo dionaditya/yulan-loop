@@ -31,7 +31,7 @@ cat > README.md <<EOF
 ---
 license: mit
 base_model: $MODEL_ID
-base_model_relation: lora
+base_model_relation: adapter
 library_name: peft
 tags:
 - looped-transformer
