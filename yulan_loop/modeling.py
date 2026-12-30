@@ -248,6 +248,12 @@ class LoopedLlama(nn.Module):
         if input_ids.dim() != 2 or input_ids.shape[0] != 1:
             raise ValueError("generate() currently supports batch size 1 only")
         eos = eos_token_id if eos_token_id is not None else self.base.config.eos_token_id
+        if eos is None:
+            eos_set = set()
+        elif isinstance(eos, (list, tuple, set)):
+            eos_set = {int(e) for e in eos}
+        else:
+            eos_set = {int(eos)}
         generated = input_ids.clone()
         cache: Optional[DynamicCache] = None
         cur_ids = input_ids
@@ -286,7 +292,7 @@ class LoopedLlama(nn.Module):
                 nxt_token = logits.argmax(dim=-1, keepdim=True)
 
             generated = torch.cat([generated, nxt_token], dim=1)
-            if eos is not None and int(nxt_token.item()) == eos:
+            if eos_set and int(nxt_token.item()) in eos_set:
                 break
             cur_ids = nxt_token
             cur_mask = (
