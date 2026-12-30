@@ -16,6 +16,7 @@ Usage (GPU box):
 """
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -30,7 +31,7 @@ LEARNER_INSTR = (
     "You are a memory consolidation model. From the TEXT below, write memory entries "
     "that would be useful to remember for later sessions: key facts, domain knowledge, "
     "recurring patterns, notable style or language features. "
-    "Output ONLY a JSON list of short strings (max 8 entries, each max 25 words). "
+    "Output ONLY a JSON list of at most 5 short strings (each max 15 words). "
     "If the text contains nothing worth remembering, output [].\n\nTEXT:\n"
 )
 
@@ -45,7 +46,7 @@ def main():
     ap.add_argument("--limit", type=int, default=100)
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--max-chunk-tokens", type=int, default=3000)
-    ap.add_argument("--max-new", type=int, default=220)
+    ap.add_argument("--max-new", type=int, default=448)
     args = ap.parse_args()
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -82,8 +83,24 @@ def main():
             with torch.no_grad():
                 out_ids = m.generate(pids, max_new_tokens=args.max_new, do_sample=False)
             resp = tok.decode(out_ids[0, pids.shape[1]:], skip_special_tokens=True).strip()
+            entries = None
+            m = re.search(r"```(?:json)?\s*(\[[\s\S]*?\])\s*```", resp)
+            if m:
+                try:
+                    entries = json.loads(m.group(1))
+                except Exception:
+                    pass
+            if entries is None:
+                m = re.search(r"\[[\s\S]*\]", resp)
+                if m:
+                    try:
+                        entries = json.loads(m.group(0))
+                    except Exception:
+                        pass
             rec = {"src": o.get("src", "?"), "cat": o.get("cat", "?"),
-                   "head": text[:120].replace("\n", " "), "response": resp}
+                   "head": text[:120].replace("\n", " "), "response": resp,
+                   "entries": entries,
+                   "parse_ok": isinstance(entries, list) and len(entries) > 0}
             out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             out_f.flush()
             n_done += 1
