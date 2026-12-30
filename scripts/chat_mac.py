@@ -161,19 +161,34 @@ def main():
               f"lower --context or shorten prompts.")
 
     mode = "one-shot" if args.prompt else "chat; '/reset' clears history, Ctrl-D exits"
-    print(f"device={dev} dtype={dtype} — {mode} (generates until EOS)\n")
+    print(f"device={dev} dtype={dtype} — {mode} (streams until EOS; Ctrl-C stops generation)\n")
 
-    def generate(msgs):
+    def generate_streamed(msgs, on_text=None):
+        """Stream tokens as they're generated; Ctrl-C stops generation and keeps
+        the partial response. Returns the full decoded text (for history)."""
         prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         ids = tok(prompt, add_special_tokens=False, return_tensors="pt").input_ids.to(dev)
         do_sample = args.temperature > 0
-        with torch.no_grad():
-            out = m.generate(ids, max_new_tokens=args.max_new, do_sample=do_sample,
-                             temperature=max(args.temperature, 1e-5))
-        return tok.decode(out[0, ids.shape[1]:], skip_special_tokens=True).strip()
+        buffer = []
+        try:
+            with torch.no_grad():
+                for tid in m.generate_stream(ids, max_new_tokens=args.max_new,
+                                             do_sample=do_sample,
+                                             temperature=max(args.temperature, 1e-5)):
+                    buffer.append(tid)
+                    if on_text is not None:
+                        on_text(tok.decode([tid], skip_special_tokens=False))
+        except KeyboardInterrupt:
+            if on_text is not None:
+                on_text("\n[stopped — partial response kept]")
+        finally:
+            if on_text is not None:
+                on_text("\n")
+        return tok.decode(buffer, skip_special_tokens=True).strip()
 
     if args.prompt:
-        print(generate([{"role": "user", "content": args.prompt}]))
+        generate_streamed([{"role": "user", "content": args.prompt}],
+                          on_text=lambda s: print(s, end="", flush=True))
         return
 
     msgs = []
@@ -189,9 +204,10 @@ def main():
             print("(history cleared)")
             continue
         msgs.append({"role": "user", "content": line})
-        text = generate(msgs)
+        print("bot: ", end="", flush=True)
+        text = generate_streamed(msgs, on_text=lambda s: print(s, end="", flush=True))
         msgs.append({"role": "assistant", "content": text})
-        print(f"\nbot: {text}\n", flush=True)
+        print(flush=True)
 
 
 if __name__ == "__main__":

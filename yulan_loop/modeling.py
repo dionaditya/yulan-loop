@@ -302,6 +302,80 @@ class LoopedLlama(nn.Module):
             )
         return generated
 
+    def generate_stream(
+        self,
+        input_ids: torch.LongTensor,
+        max_new_tokens: int = 64,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        top_p: int = 1.0,
+        eos_token_id: Optional[int] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+    ):
+        """Streaming variant of generate(): yields each new token id as produced.
+
+        Stops (without yielding) at the first EOS token or the cap. Same
+        cache/mask/sampling logic as generate(); batch size 1 only. Consumers
+        can catch KeyboardInterrupt mid-iteration to stop generation early.
+        """
+        if input_ids.dim() != 2 or input_ids.shape[0] != 1:
+            raise ValueError("generate_stream() currently supports batch size 1 only")
+        eos = eos_token_id if eos_token_id is not None else self.base.config.eos_token_id
+        if eos is None:
+            eos_set = set()
+        elif isinstance(eos, (list, tuple, set)):
+            eos_set = {int(e) for e in eos}
+        else:
+            eos_set = {int(eos)}
+        cache: Optional[DynamicCache] = None
+        cur_ids = input_ids
+        cur_mask = attention_mask
+
+        for _ in range(max_new_tokens):
+            out = self.forward(
+                input_ids=cur_ids,
+                attention_mask=cur_mask,
+                cache=cache,
+                use_cache=True,
+            )
+            cache = out.past_key_values
+            logits = out.logits[:, -1, :].float()
+
+            if do_sample:
+                if temperature <= 0:
+                    raise ValueError("temperature must be > 0 when do_sample=True")
+                logits = logits / temperature
+                if top_k and top_k > 0:
+                    v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                    logits[logits < v[:, [-1]]] = -float("inf")
+                if top_p < 1.0:
+                    srt, idx = torch.sort(logits, descending=True)
+                    cum = torch.cumsum(torch.softmax(srt, dim=-1), dim=-1)
+                    cut = cum > top_p
+                    cut[..., 1:] = cut[..., :-1].clone()
+                    cut[..., 0] = False
+                    logits[cut] = -float("inf")
+                    probs = torch.softmax(logits, dim=-1)
+                    nxt = torch.multinomial(probs, num_samples=1)
+                    nxt_token = idx.gather(1, nxt)
+                else:
+                    nxt_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1)
+            else:
+                nxt_token = logits.argmax(dim=-1, keepdim=True)
+
+            tid = int(nxt_token.item())
+            if eos_set and tid in eos_set:
+                break
+            yield tid
+            cur_ids = nxt_token
+            if cur_mask is None:
+                cur_mask = torch.ones(1, input_ids.shape[1] + 1, dtype=torch.long,
+                                      device=input_ids.device)
+            else:
+                cur_mask = torch.cat([cur_mask, torch.ones(1, 1, dtype=torch.long,
+                                                           device=input_ids.device)], dim=1)
+
     # ---------------------------------------------------------- (de)serialize
     def save_loop_config(self, path: Union[str, Path]) -> None:
         Path(path).write_text(json.dumps(asdict(self.loop_config), indent=2))
