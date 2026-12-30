@@ -312,6 +312,7 @@ class LoopedLlama(nn.Module):
         top_p: int = 1.0,
         eos_token_id: Optional[int] = None,
         attention_mask: Optional[torch.Tensor] = None,
+        repetition_penalty: float = 1.0,
     ):
         """Streaming variant of generate(): yields each new token id as produced.
 
@@ -323,6 +324,9 @@ class LoopedLlama(nn.Module):
             raise ValueError("generate_stream() currently supports batch size 1 only")
         eos = eos_token_id if eos_token_id is not None else self.base.config.eos_token_id
         if eos is None:
+            gc = getattr(self.base, "generation_config", None)
+            eos = getattr(gc, "eos_token_id", None) if gc is not None else None
+        if eos is None:
             eos_set = set()
         elif isinstance(eos, (list, tuple, set)):
             eos_set = {int(e) for e in eos}
@@ -331,6 +335,7 @@ class LoopedLlama(nn.Module):
         cache: Optional[DynamicCache] = None
         cur_ids = input_ids
         cur_mask = attention_mask
+        seen = input_ids[0].tolist() if repetition_penalty and repetition_penalty != 1.0 else []
 
         for _ in range(max_new_tokens):
             out = self.forward(
@@ -341,6 +346,12 @@ class LoopedLlama(nn.Module):
             )
             cache = out.past_key_values
             logits = out.logits[:, -1, :].float()
+            if seen:
+                for prev_id in set(seen):
+                    if logits[0, prev_id] > 0:
+                        logits[0, prev_id] /= repetition_penalty
+                    else:
+                        logits[0, prev_id] *= repetition_penalty
 
             if do_sample:
                 if temperature <= 0:
@@ -367,6 +378,7 @@ class LoopedLlama(nn.Module):
             tid = int(nxt_token.item())
             if eos_set and tid in eos_set:
                 break
+            seen.append(tid)
             yield tid
             cur_ids = nxt_token
             if cur_mask is None:

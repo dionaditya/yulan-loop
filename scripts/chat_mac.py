@@ -93,6 +93,9 @@ def main():
                          ">native applies RoPE scaling (quality beyond native is unverified)")
     ap.add_argument("--rope", choices=["yarn", "linear"], default="yarn",
                     help="RoPE scaling type when --context exceeds native")
+    ap.add_argument("--repetition-penalty", type=float, default=1.0,
+                    help="penalize >1 for already-seen tokens (1.1-1.15 breaks greedy "
+                         "loops; 1.0 = off)")
     args = ap.parse_args()
 
     dev = "mps" if torch.backends.mps.is_available() else "cpu"
@@ -163,6 +166,23 @@ def main():
     mode = "one-shot" if args.prompt else "chat; '/reset' clears history, Ctrl-D exits"
     print(f"device={dev} dtype={dtype} — {mode} (streams until EOS; Ctrl-C stops generation)\n")
 
+    # Robust stop set: tokenizer EOS + generation_config eos + the chat template's
+    # end-of-turn token (<|eot_id|>) — the model ENDS its turn with it, so
+    # generation must stop there too. config.eos_token_id alone misses it and the
+    # model rambles/repeats after the turn marker.
+    stop_ids = set()
+    if tok.eos_token_id is not None:
+        stop_ids.add(int(tok.eos_token_id))
+    gc = getattr(m.base, "generation_config", None)
+    gc_eos = getattr(gc, "eos_token_id", None) if gc is not None else None
+    if gc_eos is not None:
+        for e in (gc_eos if isinstance(gc_eos, (list, tuple, set)) else [gc_eos]):
+            stop_ids.add(int(e))
+    if "<|eot_id|>" in (tok.chat_template or ""):
+        stop_ids.update(tok("<|eot_id|>", add_special_tokens=False)["input_ids"])
+    stop_list = sorted(stop_ids)
+    print(f"stop ids: {stop_list}")
+
     def generate_streamed(msgs, on_text=None):
         """Stream tokens as they're generated; Ctrl-C stops generation and keeps
         the partial response. Returns the full decoded text (for history)."""
@@ -170,14 +190,28 @@ def main():
         ids = tok(prompt, add_special_tokens=False, return_tensors="pt").input_ids.to(dev)
         do_sample = args.temperature > 0
         buffer = []
+        prev_text = ""
         try:
             with torch.no_grad():
                 for tid in m.generate_stream(ids, max_new_tokens=args.max_new,
                                              do_sample=do_sample,
-                                             temperature=max(args.temperature, 1e-5)):
+                                             temperature=max(args.temperature, 1e-5),
+                                             eos_token_id=stop_list,
+                                             repetition_penalty=args.repetition_penalty):
                     buffer.append(tid)
                     if on_text is not None:
-                        on_text(tok.decode([tid], skip_special_tokens=False))
+                        # context-aware decode: single-token decode loses spaces
+                        # (this tokenizer needs buffer context) — decode the whole
+                        # buffer and emit only the new suffix
+                        full = tok.decode(buffer, skip_special_tokens=True)
+                        if full.startswith(prev_text):
+                            on_text(full[len(prev_text):])
+                        else:
+                            i = 0
+                            while i < min(len(prev_text), len(full)) and prev_text[i] == full[i]:
+                                i += 1
+                            on_text(full[i:])
+                        prev_text = full
         except KeyboardInterrupt:
             if on_text is not None:
                 on_text("\n[stopped — partial response kept]")
