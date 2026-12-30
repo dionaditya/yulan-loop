@@ -94,8 +94,8 @@ def main():
     tok = AutoTokenizer.from_pretrained(args.tokenizer)
     t0 = time.time()
 
-    train_files = sorted(d.glob("train-*.parquet"))
-    valid_files = sorted(d.glob("validation-*.parquet"))
+    train_files = sorted(d.glob("data/train-*.parquet"))
+    valid_files = sorted(d.glob("data/validation-*.parquet"))
     print(f"train files: {[f.name for f in train_files]}", flush=True)
 
     train_rows = []
